@@ -1,9 +1,11 @@
 """FastAPI web application for sign language video training."""
 
+import contextvars
 import csv
-import io
-import base64
 import json
+import os
+import time
+import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -27,21 +29,70 @@ from src.train.preprocess_pipeline import (
 
 app = FastAPI(title="sudo-visign Web App")
 
-# Mount static files directory
-static_dir = Path("static")
-static_dir.mkdir(exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+# Cluster sets ENABLE_WEB_UI=false so the process does not create directories on a read-only root.
+ENABLE_WEB_UI = os.environ.get("ENABLE_WEB_UI", "true").lower() == "true"
+CHECKPOINT_PATH = Path(os.environ.get("CHECKPOINT_PATH", "artifacts/lstm_150.pt"))
+LABEL_MAPPING_PATH = Path(os.environ.get("LABEL_MAPPING_PATH", "label_mapping.json"))
+TARGET_FRAMES = int(os.environ.get("TARGET_FRAMES", "150"))
+MIN_FRAMES = int(os.environ.get("MIN_FRAMES", "10"))
+MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "600"))
+MAX_VIDEO_BYTES = int(os.environ.get("MAX_VIDEO_BYTES", str(20 * 1024 * 1024)))
+TOP_K = int(os.environ.get("TOP_K", "5"))
 
-# Templates directory
-templates_dir = Path("templates")
-templates_dir.mkdir(exist_ok=True)
-templates = Jinja2Templates(directory=str(templates_dir))
+# Milliseconds per stage for the current request. Values only, never payloads.
+request_stages: contextvars.ContextVar[Dict[str, float]] = contextvars.ContextVar("request_stages")
+
+
+def note_stage(name: str, started: float) -> None:
+    elapsed = round((time.perf_counter() - started) * 1000, 1)
+    try:
+        request_stages.get()[name] = elapsed
+    except LookupError:
+        pass
+
+
+@app.middleware("http")
+async def access_log(request: Request, call_next):
+    """Log request metadata only. Never log the body, video, or keypoints."""
+    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+    stages: Dict[str, float] = {}
+    token = request_stages.set(stages)
+    started = time.perf_counter()
+    status_code = 500
+    error_type = "-"
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+    except Exception as exc:
+        error_type = type(exc).__name__
+        raise
+    finally:
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        version = "-" if model_bundle is None else model_bundle.get("model_version", "-")
+        stage_fields = " ".join(f"{key}={value}" for key, value in stages.items())
+        print(
+            f"request_id={request_id} method={request.method} path={request.url.path} "
+            f"status={status_code} duration_ms={duration_ms} model_version={version} "
+            f"error_type={error_type} {stage_fields}".rstrip()
+        )
+        request_stages.reset(token)
+    response.headers["x-request-id"] = request_id
+    return response
+
+if ENABLE_WEB_UI:
+    static_dir = Path("static")
+    static_dir.mkdir(exist_ok=True)
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    templates_dir = Path("templates")
+    templates_dir.mkdir(exist_ok=True)
+    templates = Jinja2Templates(directory=str(templates_dir))
+else:
+    templates = None
 
 # Constants
 POSE_LEN = 25
 HAND_LEN = 21
 FACE_LEN = 468
-TARGET_FRAMES = 150
 UPPER_BODY_INDEXES = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
     11, 13, 15, 17, 19, 21,
@@ -124,7 +175,8 @@ def load_model_bundle(checkpoint_path: Path, json_path: Optional[Path] = None):
         "idx_to_label": idx_to_label,
         "label2idx": label2idx,  # Lưu thêm để dùng cho API
         "input_dim": input_dim,
-        "device": device
+        "device": device,
+        "model_version": checkpoint_path.name,
     }
     
     print(f"Model loaded successfully. Device: {device}, Classes: {len(idx_to_label)}")
@@ -213,115 +265,119 @@ def process_video(video_bytes: bytes) -> Dict:
     global model_bundle
     
     if model_bundle is None:
-        raise HTTPException(status_code=500, detail="Model not loaded")
+        raise HTTPException(status_code=503, detail="model_not_loaded")
+    if len(video_bytes) > MAX_VIDEO_BYTES:
+        raise HTTPException(status_code=413, detail="video_too_large")
     
-    # Create temporary file for video
     import tempfile
-    with tempfile.NamedTemporaryFile(delete=False, suffix='.webm') as tmp:
-        tmp.write(video_bytes)
-        tmp_path = tmp.name
-    
-    cap = cv2.VideoCapture(tmp_path)
-    
-    # Get video properties for optimization
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    
-    # Optimize: resize frames to smaller size for faster processing
-    TARGET_WIDTH = 640
-    TARGET_HEIGHT = 360
-    
-    # Reuse cached holistic instance for better performance
-    global _holistic_cache
-    if _holistic_cache is None:
-        _holistic_cache = mp.solutions.holistic.Holistic(
-            static_image_mode=False,
-            model_complexity=0,  # Reduce complexity for speed (0=fastest, 2=most accurate)
-            enable_segmentation=False,
-            refine_face_landmarks=False,
-            smooth_landmarks=True,
-        )
-    holistic = _holistic_cache
-    
-    keypoint_buffer = []
-    frame_count = 0
-    
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        # Resize frame for faster processing
-        frame_resized = cv2.resize(frame, (TARGET_WIDTH, TARGET_HEIGHT))
-        frame_rgb = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
-        
-        results = holistic.process(frame_rgb)
-        
-        kp = {
-            "pose": landmark_to_array(
-                results.pose_landmarks.landmark if results.pose_landmarks else [],
-                expected_n=33
-            )[UPPER_BODY_INDEXES],
-            "left_hand": landmark_to_array(
-                results.left_hand_landmarks.landmark if results.left_hand_landmarks else [],
-                HAND_LEN
-            ),
-            "right_hand": landmark_to_array(
-                results.right_hand_landmarks.landmark if results.right_hand_landmarks else [],
-                HAND_LEN
-            ),
-            "face": landmark_to_array(
-                results.face_landmarks.landmark if results.face_landmarks else [],
-                FACE_LEN
-            ),
-        }
-        keypoint_buffer.append(kp)
-        frame_count += 1
-    
-    cap.release()
-    # Don't close holistic - keep it cached for next request
-    Path(tmp_path).unlink()  # Delete temp file
-    
+    tmp_path = None
+    try:
+        started = time.perf_counter()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".webm", dir="/tmp") as tmp:
+            tmp.write(video_bytes)
+            tmp_path = tmp.name
+        note_stage("read_ms", started)
+
+        started = time.perf_counter()
+        cap = cv2.VideoCapture(tmp_path)
+        note_stage("decode_open_ms", started)
+
+        target_width = 640
+        target_height = 360
+
+        global _holistic_cache
+        if _holistic_cache is None:
+            _holistic_cache = mp.solutions.holistic.Holistic(
+                static_image_mode=False,
+                model_complexity=0,
+                enable_segmentation=False,
+                refine_face_landmarks=False,
+                smooth_landmarks=True,
+            )
+        holistic = _holistic_cache
+
+        keypoint_buffer = []
+        decode_s = 0.0
+        mediapipe_s = 0.0
+
+        while cap.isOpened():
+            started = time.perf_counter()
+            ret, frame = cap.read()
+            decode_s += time.perf_counter() - started
+            if not ret:
+                break
+
+            frame_resized = cv2.resize(frame, (target_width, target_height))
+            frame_rgb = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
+
+            started = time.perf_counter()
+            results = holistic.process(frame_rgb)
+            mediapipe_s += time.perf_counter() - started
+
+            keypoint_buffer.append({
+                "pose": landmark_to_array(
+                    results.pose_landmarks.landmark if results.pose_landmarks else [],
+                    expected_n=33,
+                )[UPPER_BODY_INDEXES],
+                "left_hand": landmark_to_array(
+                    results.left_hand_landmarks.landmark if results.left_hand_landmarks else [],
+                    HAND_LEN,
+                ),
+                "right_hand": landmark_to_array(
+                    results.right_hand_landmarks.landmark if results.right_hand_landmarks else [],
+                    HAND_LEN,
+                ),
+                "face": landmark_to_array(
+                    results.face_landmarks.landmark if results.face_landmarks else [],
+                    FACE_LEN,
+                ),
+            })
+        cap.release()
+        try:
+            request_stages.get()["decode_ms"] = round(decode_s * 1000, 1)
+            request_stages.get()["mediapipe_ms"] = round(mediapipe_s * 1000, 1)
+        except LookupError:
+            pass
+    finally:
+        if tmp_path:
+            Path(tmp_path).unlink(missing_ok=True)
+
     if not keypoint_buffer:
-        raise HTTPException(status_code=400, detail="No frames extracted from video")
-    
-    # Resample
+        raise HTTPException(status_code=422, detail="no_frames")
+    if len(keypoint_buffer) > MAX_FRAMES:
+        raise HTTPException(status_code=422, detail="too_many_frames")
+
+    started = time.perf_counter()
     resampled = resample_keypoints(keypoint_buffer, TARGET_FRAMES)
-    
-    # Stack
     pose = np.stack([frame["pose"] for frame in resampled], axis=0)
     left_hand = np.stack([frame["left_hand"] for frame in resampled], axis=0)
     right_hand = np.stack([frame["right_hand"] for frame in resampled], axis=0)
     face = np.stack([frame["face"] for frame in resampled], axis=0)
-    
-    # Build features
     seq = build_feature_sequence(pose, left_hand, right_hand, face, add_velocity=True)
     features = seq["features"]
     frame_mask = seq["frame_mask"]
-    
+    note_stage("preprocess_ms", started)
+
     if features.shape[1] != model_bundle["input_dim"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Feature dimension {features.shape[1]} does not match model expectation {model_bundle['input_dim']}"
-        )
-    
-    # Predict
+        raise HTTPException(status_code=422, detail="feature_dimension_mismatch")
+
+    started = time.perf_counter()
     inputs = torch.from_numpy(features).unsqueeze(0).to(model_bundle["device"])
     mask = torch.from_numpy(frame_mask).unsqueeze(0).to(model_bundle["device"])
-    
     with torch.inference_mode():
         logits, _ = model_bundle["model"](inputs, mask)
         probs = torch.softmax(logits, dim=-1).cpu().numpy()[0]
-    
-    # Get top predictions
-    top_indices = probs.argsort()[::-1][:5]
+    note_stage("infer_ms", started)
+
+    started = time.perf_counter()
+    top_indices = probs.argsort()[::-1][:TOP_K]
     predictions = []
     for idx in top_indices:
         label = model_bundle["idx_to_label"].get(int(idx), str(idx))
-        prob = float(probs[idx] * 100.0)
-        predictions.append({"label": label, "probability": prob})
-    
-    return {"predictions": predictions}
+        predictions.append({"label": label, "probability": float(probs[idx] * 100.0)})
+    note_stage("serialize_ms", started)
+
+    return {"predictions": predictions, "model_version": model_bundle.get("model_version")}
 
 
 def load_video_data() -> List[Dict[str, str]]:
@@ -352,46 +408,45 @@ def extract_vimeo_id(video_url: str) -> str:
 
 @app.on_event("startup")
 async def startup_event():
-    """Load model on startup."""
-    # Tìm checkpoint ở nhiều vị trí có thể
-    possible_checkpoints = [
-        Path("lstm_150.pt"),  # Root directory
-        Path("artifacts/lstm_150.pt"),  # Artifacts directory
-        Path("checkpoints/lstm_150.pt"),  # Checkpoints directory
-    ]
-    
-    checkpoint_path = None
-    for cp in possible_checkpoints:
-        if cp.exists():
-            checkpoint_path = cp
-            break
-    
-    if checkpoint_path is None:
-        print("Warning: Không tìm thấy lstm_150.pt ở các vị trí:")
-        for cp in possible_checkpoints:
-            print(f"  - {cp}")
-        print("Prediction will not be available until model is loaded.")
+    """Load the pinned checkpoint. /readyz stays 503 until this succeeds."""
+    torch.set_num_threads(int(os.environ.get("TORCH_NUM_THREADS", "1")))
+    if not CHECKPOINT_PATH.exists():
+        print(f"Warning: checkpoint not found at {CHECKPOINT_PATH}. Predictions stay unavailable.")
         return
-    
-    # Tìm JSON mapping
-    json_path = Path("label_mapping.json")
-    if not json_path.exists():
-        print(f"Info: Không tìm thấy {json_path}, sẽ chỉ dùng mapping từ checkpoint")
-        json_path = None
-    
+
+    json_path = LABEL_MAPPING_PATH if LABEL_MAPPING_PATH.exists() else None
     try:
-        load_model_bundle(checkpoint_path, json_path)
-        print(f"✓ Model loaded từ: {checkpoint_path}")
-        if json_path:
-            print(f"✓ JSON mapping: {json_path}")
-    except Exception as e:
-        print(f"Error: Could not load model: {e}")
-        print("Prediction will not be available until model is loaded.")
+        load_model_bundle(CHECKPOINT_PATH, json_path)
+        print(f"Model loaded from {CHECKPOINT_PATH}")
+    except Exception as exc:
+        print(f"Error: could not load model: {type(exc).__name__}")
+
+
+@app.get("/healthz")
+async def healthz():
+    """Process is up. Does not check whether the checkpoint is loaded."""
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+async def readyz():
+    """Ready only after the checkpoint is loaded. Kubernetes uses this before sending traffic."""
+    if model_bundle is None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "reason": "model_not_loaded"},
+        )
+    return {
+        "status": "ready",
+        "model_version": model_bundle.get("model_version"),
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    """Main page."""
+    """Main page. Disabled in the cluster so the image does not need the dataset browser."""
+    if not ENABLE_WEB_UI or templates is None:
+        return JSONResponse({"service": "visign-model", "ui": False})
     videos = load_video_data()
     
     # Get unique topics
@@ -414,12 +469,17 @@ async def index(request: Request):
 @app.post("/api/predict")
 async def predict_video(file: UploadFile = File(...)):
     """Predict sign language from uploaded video."""
+    started = time.perf_counter()
+    video_bytes = await file.read()
+    note_stage("upload_ms", started)
     try:
-        video_bytes = await file.read()
         result = process_video(video_bytes)
         return JSONResponse(content=result)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"predict_failed error_type={type(exc).__name__}")
+        raise HTTPException(status_code=500, detail="prediction_failed")
 
 
 class KeypointsRequest(BaseModel):
@@ -432,13 +492,13 @@ async def predict_keypoints(keypoints_data: KeypointsRequest):
     global model_bundle
     
     if model_bundle is None:
-        raise HTTPException(status_code=500, detail="Model not loaded")
+        raise HTTPException(status_code=503, detail="model_not_loaded")
     
     try:
         keypoint_buffer_raw = keypoints_data.keypoints
         
-        if not keypoint_buffer_raw or len(keypoint_buffer_raw) < 10:
-            return JSONResponse(content={"predictions": []})
+        if not keypoint_buffer_raw or len(keypoint_buffer_raw) < MIN_FRAMES:
+            raise HTTPException(status_code=422, detail="too_few_frames")
         
         # Convert JSON format to numpy arrays
         keypoint_buffer = []
@@ -461,47 +521,53 @@ async def predict_keypoints(keypoints_data: KeypointsRequest):
             }
             keypoint_buffer.append(kp)
         
-        # Resample to target frames
+        started = time.perf_counter()
         resampled = resample_keypoints(keypoint_buffer, TARGET_FRAMES)
-        
-        # Stack
         pose = np.stack([frame["pose"] for frame in resampled], axis=0)
         left_hand = np.stack([frame["left_hand"] for frame in resampled], axis=0)
         right_hand = np.stack([frame["right_hand"] for frame in resampled], axis=0)
         face = np.stack([frame["face"] for frame in resampled], axis=0)
-        
-        # Build features
         seq = build_feature_sequence(pose, left_hand, right_hand, face, add_velocity=True)
         features = seq["features"]
         frame_mask = seq["frame_mask"]
+        note_stage("preprocess_ms", started)
         
         if features.shape[1] != model_bundle["input_dim"]:
-            return JSONResponse(content={"predictions": []})
-        
-        # Predict
+            raise HTTPException(status_code=422, detail="feature_dimension_mismatch")
+
+        started = time.perf_counter()
         inputs = torch.from_numpy(features).unsqueeze(0).to(model_bundle["device"])
         mask = torch.from_numpy(frame_mask).unsqueeze(0).to(model_bundle["device"])
         
         with torch.inference_mode():
             logits, _ = model_bundle["model"](inputs, mask)
             probs = torch.softmax(logits, dim=-1).cpu().numpy()[0]
-        
-        # Get top predictions
-        top_indices = probs.argsort()[::-1][:5]
+        note_stage("infer_ms", started)
+
+        started = time.perf_counter()
+        top_indices = probs.argsort()[::-1][:TOP_K]
         predictions = []
         for idx in top_indices:
             label = model_bundle["idx_to_label"].get(int(idx), str(idx))
-            prob = float(probs[idx] * 100.0)
-            predictions.append({"label": label, "probability": prob})
-        
-        return JSONResponse(content={"predictions": predictions})
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+            predictions.append({"label": label, "probability": float(probs[idx] * 100.0)})
+        note_stage("serialize_ms", started)
+
+        return JSONResponse(content={
+            "predictions": predictions,
+            "model_version": model_bundle.get("model_version"),
+        })
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"predict_keypoints_failed error_type={type(exc).__name__}")
+        raise HTTPException(status_code=500, detail="prediction_failed")
 
 
 @app.get("/api/videos")
 async def get_videos():
     """API endpoint to get all videos."""
+    if not ENABLE_WEB_UI:
+        raise HTTPException(status_code=404, detail="web_ui_disabled")
     videos = load_video_data()
     for video in videos:
         video["vimeo_id"] = extract_vimeo_id(video["video_url"])
@@ -511,6 +577,8 @@ async def get_videos():
 @app.get("/api/topics")
 async def get_topics():
     """API endpoint to get all topics."""
+    if not ENABLE_WEB_UI:
+        raise HTTPException(status_code=404, detail="web_ui_disabled")
     videos = load_video_data()
     topics = sorted(set(v["topic"] for v in videos))
     return {"topics": topics}
@@ -522,7 +590,7 @@ async def get_labels():
     global model_bundle
     
     if model_bundle is None:
-        raise HTTPException(status_code=503, detail="Model not loaded alslksalknskdv")
+        raise HTTPException(status_code=503, detail="Model not loaded")
     
     idx_to_label = model_bundle.get("idx_to_label", {})
     # Trả về danh sách labels sắp xếp theo index
@@ -536,6 +604,5 @@ async def get_labels():
 
 if __name__ == "__main__":
     import uvicorn
-    import os
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run(app, host="0.0.0.0", port=port)
