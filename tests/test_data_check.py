@@ -58,5 +58,12 @@ class DataCheckTests(unittest.TestCase):
         self._assert_error("duplicate content")
 
 
+    def test_reencoded_clip(self) -> None:
+        with np.load(self.clip) as payload:
+            arrays = {key: payload[key] + 0.0005 for key in payload.files}
+        np.savez(self.root / "syn_a" / "again.npz", **arrays)
+        self._assert_error("same recording saved twice")
+
+
 if __name__ == "__main__":
     unittest.main()

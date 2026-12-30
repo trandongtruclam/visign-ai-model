@@ -1,0 +1,4 @@
+{
+  "min_macro_f1": 0.40,
+  "max_latency_ms": 100
+}

@@ -54,11 +54,11 @@ def build_index_csv(data_dir, out_csv, splits_json=None):
         splits = payload.get("sources", payload)
 
     rows = []
-    for label in os.listdir(data_dir):
+    for label in sorted(os.listdir(data_dir)):  # row order feeds the shuffled training order
         label_dir = os.path.join(data_dir, label)
         if not os.path.isdir(label_dir):
             continue
-        for f in glob.glob(os.path.join(label_dir, '*.npz')):
+        for f in sorted(glob.glob(os.path.join(glob.escape(label_dir), '*.npz'))):
             source_id = _source_id_from_filename(f)
             source_key = f"{label}/{source_id}"
             row = {"filepath": f, "label": label, "source_video": source_key}
@@ -87,7 +87,8 @@ def extract_face_subset(face_arr, use_pca=False, n_pca=30):
     return subset.reshape(face_arr.shape[0], -1)
 
 # Center and scale all keypoints per frame by shoulders
-POSE_L_SH_IDX, POSE_R_SH_IDX = 11, 12
+# Positions in the 25-point pose (see UPPER_BODY_INDEXES), not MediaPipe ids: 12 is the left elbow.
+POSE_L_SH_IDX, POSE_R_SH_IDX = 11, 17
 
 def center_and_scale(pose, left_hand, right_hand, face):
     left_sh = pose[:, POSE_L_SH_IDX, :2]

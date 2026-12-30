@@ -48,12 +48,12 @@ spec:
   }
 
   parameters {
-    string(name: 'DATASET_VERSION', defaultValue: 'keypoints-v1', description: 'Prefix under s3://<artifacts>/datasets/')
+    string(name: 'DATASET_VERSION', defaultValue: 'keypoints-v2', description: 'Prefix under s3://<artifacts>/datasets/')
     string(name: 'EPOCHS', defaultValue: '30')
     string(name: 'N_AUGMENT', defaultValue: '10')
     string(name: 'SEED', defaultValue: '42')
-    string(name: 'MIN_MACRO_F1', defaultValue: '0.40', description: 'Minimum macro-F1 on supported test classes')
-    string(name: 'MAX_LATENCY_MS', defaultValue: '100', description: 'Maximum offline CPU p95 latency')
+    // Gate thresholds live in mlops/thresholds.json, so changing them takes a commit.
+    booleanParam(name: 'REHEARSAL', defaultValue: false, description: 'Practise a release: macro-F1 is recorded but not enforced, and the model is marked')
   }
 
   triggers {
@@ -68,11 +68,11 @@ spec:
 
   // Values set globally in Jenkins win, see deploy/local/jenkins-values.yaml in the visign repo.
   environment {
-    AWS_REGION = "us-east-2"
-    AWS_DEFAULT_REGION = "us-east-2"
-    REGISTRY   = "${env.REGISTRY ?: '569486437992.dkr.ecr.us-east-2.amazonaws.com'}"
+    AWS_REGION = "ap-southeast-2"
+    AWS_DEFAULT_REGION = "ap-southeast-2"
+    REGISTRY   = "${env.REGISTRY ?: '121728644258.dkr.ecr.ap-southeast-2.amazonaws.com'}"
     IMAGE      = "visign-model"
-    ARTIFACTS  = "${env.ARTIFACTS ?: 'visign-staging-artifacts-569486437992'}"
+    ARTIFACTS  = "${env.ARTIFACTS ?: 'visign-staging-artifacts-121728644258'}"
     PYTHONUNBUFFERED = "1"
     OMP_NUM_THREADS = "2"
   }

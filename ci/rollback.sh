@@ -5,8 +5,8 @@
 #   bash ci/rollback.sh <version> "<reason>"
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2} PYTHONUTF8=1
-ACCOUNT=569486437992
+export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-ap-southeast-2} PYTHONUTF8=1
+ACCOUNT=121728644258
 BUCKET=${BUCKET:-visign-staging-artifacts-$ACCOUNT}
 IMAGE=${IMAGE:-$ACCOUNT.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/visign-model}
 KUBE_CONTEXT=${KUBE_CONTEXT:-visign-staging}

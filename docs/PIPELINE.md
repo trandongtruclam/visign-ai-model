@@ -6,7 +6,7 @@ Jenkins và máy local gọi cùng lệnh, từ thư mục `ai-model/`.
 python -m mlops.pipeline check-data
 python -m mlops.pipeline run --synthetic --register --epochs 2
 python -m mlops.pipeline registry show
-python -m mlops.pipeline run --data-dir dataset/keypoints --register --epochs 60
+python -m mlops.pipeline run --data-dir dataset/keypoints-v2 --register --epochs 60
 python -m mlops.pipeline registry promote <version> --to Approved --reason "gate passed"
 python -m mlops.pipeline registry export Approved --out artifacts
 python -m mlops.pipeline registry rollback <version> --reason "smoke failed"
@@ -21,7 +21,7 @@ Bản synthetic qua cổng thì vào `Pending`. Lệnh `promote --to Approved` t
 
 `check-data` kiểm tra dataset mà không train. `run` luôn gọi bước này trước, dataset lỗi thì dừng với mã 2.
 
-Chạy tay thì cổng chỉ ghi macro-F1, chưa fail vì F1. Truyền `--min-macro-f1` để đặt ngưỡng. Job Jenkins mặc định dùng 0.40.
+Ngưỡng macro-F1 và độ trễ nằm trong `mlops/thresholds.json`, muốn đổi phải commit. `--rehearsal` dùng để tập luồng release: macro-F1 vẫn được ghi nhưng không chặn, và model bị đánh dấu `rehearsal` trong metadata.
 
 ## Jenkins
 
@@ -33,6 +33,6 @@ Chạy tay thì cổng chỉ ghi macro-F1, chưa fail vì F1. Truyền `--min-ma
 4. `ci/deploy.sh` cập nhật `model-api`, gọi `/metadata` và `/api/predict-keypoints`. Lỗi thì trả lại image cũ và `registry abort`.
 5. Registry luôn được lưu lại S3 khi build kết thúc.
 
-Job chạy khi có commit mới trên `main` (kiểm tra mỗi 15 phút), hằng tuần vào thứ Hai, hoặc bấm tay. Lịch chỉ có hiệu lực sau lần chạy đầu tiên. Chạy thử nhanh: `EPOCHS=1`, `N_AUGMENT=5`, `MIN_MACRO_F1=0`.
+Job chạy khi có commit mới trên `main` (kiểm tra mỗi 15 phút), hằng tuần vào thứ Hai, hoặc bấm tay. Lịch chỉ có hiệu lực sau lần chạy đầu tiên. Chạy thử nhanh: `EPOCHS=1`, `N_AUGMENT=5`, bật `REHEARSAL`.
 
 Cách dựng cụm, tạo job, đọc kết quả và rollback nằm trong `docs/RUNBOOK_ONBOARDING.md` (thư mục `docs/` cạnh `ai-model/`).

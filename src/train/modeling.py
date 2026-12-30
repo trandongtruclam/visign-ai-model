@@ -600,6 +600,24 @@ def train_model(args: argparse.Namespace) -> None:
             grad_clip=args.grad_clip,
         )
 
+        if not val_samples:
+            # No clips to spare for validation: train a fixed number of epochs and keep the last one.
+            metrics = {
+                "epoch": epoch,
+                "train_loss": train_metrics["loss"],
+                "train_acc": train_metrics["acc"],
+                "train_f1": train_metrics["f1"],
+                "lr": optimizer.param_groups[0]["lr"],
+            }
+            history.append(metrics)
+            print(
+                f"Epoch {epoch:03d} | train_loss={metrics['train_loss']:.4f} "
+                f"train_f1={metrics['train_f1']:.4f} time={time.perf_counter() - epoch_start:.0f}s"
+            )
+            if epoch == args.epochs:
+                save_checkpoint(model, optimizer, None, epoch, metrics, label2idx, best_path)
+            continue
+
         val_metrics = evaluate(model, val_loader, loss_fn, device)
         lr_before = optimizer.param_groups[0]["lr"]
         scheduler.step(val_metrics["loss"])

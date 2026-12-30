@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -15,6 +15,9 @@ import numpy as np
 EXPECTED = {"pose": (25, 3), "left_hand": (21, 3), "right_hand": (21, 3), "face": (468, 3)}
 MIN_FRAMES = 10
 LOW_HAND_PRESENCE = 0.2
+# Mean pose difference below which two clips are the same recording saved twice. In keypoints-v1 the
+# re-encoded copies sit at 0.0010 or less and the closest distinct clips at 0.0062.
+NEAR_DUPLICATE = 0.003
 
 
 def file_digests(root: Path) -> Dict[str, str]:
@@ -22,6 +25,23 @@ def file_digests(root: Path) -> Dict[str, str]:
         path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(root.rglob("*.npz"))
     }
+
+
+def near_duplicates(poses: Dict[str, np.ndarray]) -> List[Tuple[str, str]]:
+    """Pairs of clips that show the same recording. Re-encoding changes the bytes, so hashes miss them."""
+    by_shape = defaultdict(list)
+    for name in sorted(poses):
+        by_shape[poses[name].shape].append(name)
+    pairs = []
+    for names in by_shape.values():
+        stack = np.stack([poses[name][..., :2] for name in names]).astype(np.float32)
+        # Averaging over time first can only shrink the difference, so this rules pairs out safely and
+        # leaves few to compare frame by frame.
+        average = stack.mean(axis=1).reshape(len(names), -1)
+        for i in range(len(names) - 1):
+            maybe = i + 1 + np.flatnonzero(np.abs(average[i + 1 :] - average[i]).mean(axis=1) < NEAR_DUPLICATE + 1e-5)
+            pairs.extend((names[i], names[j]) for j in maybe if np.abs(stack[j] - stack[i]).mean() < NEAR_DUPLICATE)
+    return pairs
 
 
 def _problem(arrays: Dict[str, np.ndarray]) -> str:
@@ -46,6 +66,7 @@ def check_dataset(root: Path) -> Dict[str, Any]:
     low_hands: List[str] = []
     presence: List[float] = []
     classes: Counter = Counter()
+    poses: Dict[str, np.ndarray] = {}
     digests = file_digests(root)
 
     for name in digests:
@@ -64,6 +85,7 @@ def check_dataset(root: Path) -> Dict[str, Any]:
         if problem:
             errors.append(f"{name}: {problem}")
             continue
+        poses[name] = arrays["pose"]
         hands = np.any(arrays["left_hand"], axis=(1, 2)) | np.any(arrays["right_hand"], axis=(1, 2))
         ratio = float(hands.mean())
         presence.append(ratio)
@@ -75,6 +97,9 @@ def check_dataset(root: Path) -> Dict[str, Any]:
     for name, digest in digests.items():
         by_digest[digest].append(name)
     errors.extend(f"duplicate content: {names}" for names in by_digest.values() if len(names) > 1)
+    errors.extend(
+        f"same recording saved twice: {[a, b]}" for a, b in near_duplicates(poses) if digests[a] != digests[b]
+    )
 
     singletons = sorted(label for label, count in classes.items() if count == 1)
     if not digests:

@@ -11,13 +11,15 @@ if [ -z "${SKIP_INSTALL:-}" ]; then
   pip install -q --no-cache-dir -r requirements-train.txt
 fi
 python -m unittest discover -s tests
+REHEARSAL_FLAG=""
+[ "${REHEARSAL:-false}" != true ] || REHEARSAL_FLAG=--rehearsal
 
 set +e
 python -m mlops.pipeline run \
   --data-dir "$SHARED/dataset/$DATASET_VERSION" \
   --register --version "$VERSION" \
   --epochs "$EPOCHS" --n-augment "$N_AUGMENT" --seed "$SEED" \
-  --min-macro-f1 "$MIN_MACRO_F1" --max-latency-ms "$MAX_LATENCY_MS"
+  $REHEARSAL_FLAG
 status=$?
 set -e
 rm -rf work "$SHARED/dataset"

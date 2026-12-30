@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from mlops.data_check import check_dataset, write_report
-from mlops.gate import evaluate_gate
+from mlops.data_check import check_dataset, near_duplicates, write_report
+from mlops.gate import THRESHOLDS, evaluate_gate
 from mlops.registry import (
     abort_release,
     approved_digest,
@@ -99,10 +99,30 @@ def cmd_check_data(args: argparse.Namespace) -> int:
     return 0 if report["passed"] else 1
 
 
+def cmd_drop_copies(args: argparse.Namespace) -> int:
+    """Copy a dataset without the clips that repeat an earlier recording."""
+    import numpy as np
+
+    source, out = Path(args.data_dir), Path(args.out)
+    if out.exists():
+        raise SystemExit(f"{out} already exists")
+    poses = {}
+    for path in sorted(source.glob("*/*.npz")):
+        with np.load(path) as payload:
+            poses[path.relative_to(source).as_posix()] = payload["pose"]
+    dropped = sorted({copy for _, copy in near_duplicates(poses)})
+    for name in sorted(set(poses) - set(dropped)):
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / name, out / name)
+    print(json.dumps({"kept": len(poses) - len(dropped), "dropped": dropped}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     work_root = Path(args.work_dir)
     registry_root = Path(args.registry_dir)
     seed = args.seed
+    rehearsal = bool(args.rehearsal or args.synthetic)
     commit = _git_commit()
     version = args.version or _version_id(commit, seed)
     run_dir = work_root / version
@@ -151,17 +171,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     candidate_dir.mkdir()
 
     py = sys.executable
-    _run(
-        [
-            py, "-m", "src.keypoints.split_sources",
-            "--keypoints-dir", str(keypoints_dir),
-            "--output", str(splits_path),
-            "--val-ratio", "0.10",
-            "--test-ratio", "0.15",
-            "--seed", str(seed),
-        ],
-        cwd=ROOT,
-    )
+    if args.splits:
+        assigned = json.loads(Path(args.splits).read_text(encoding="utf-8"))["sources"]
+        present = {path.relative_to(keypoints_dir).with_suffix("").as_posix() for path in keypoints_dir.glob("*/*.npz")}
+        # Anything missing from the file would silently be trained on.
+        if set(assigned) != present:
+            raise ValueError(f"{args.splits} does not match the dataset: {sorted(set(assigned) ^ present)[:3]}")
+        shutil.copy2(args.splits, splits_path)
+    else:
+        _run(
+            [
+                py, "-m", "src.keypoints.split_sources",
+                "--keypoints-dir", str(keypoints_dir),
+                "--output", str(splits_path),
+                "--val-ratio", "0.10",
+                "--test-ratio", "0.15",
+                "--seed", str(seed),
+            ],
+            cwd=ROOT,
+        )
     _run(
         [
             py, "src/keypoints/augment.py",
@@ -271,6 +299,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "image_digest": os.environ.get("IMAGE_DIGEST", ""),
         "seed": seed,
         "synthetic": bool(args.synthetic),
+        "rehearsal": rehearsal,
         "hyperparameters": {
             "epochs": epochs,
             "batch_size": batch,
@@ -298,11 +327,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     report = evaluate_gate(
         candidate_dir,
-        min_macro_f1=args.min_macro_f1,
-        max_latency_ms=args.max_latency_ms,
+        min_macro_f1=THRESHOLDS["min_macro_f1"],
+        max_latency_ms=THRESHOLDS["max_latency_ms"],
+        rehearsal=rehearsal,
     )
     status = "Pending" if report["passed"] else "Rejected"
-    reason = "gate passed" if report["passed"] else "gate failed: " + ",".join(report["failed_required"])
+    accepted = "rehearsal, macro-F1 not enforced" if rehearsal else "gate passed"
+    reason = accepted if report["passed"] else "gate failed: " + ",".join(report["failed_required"])
 
     exit_code = 0 if report["passed"] else 1
     if args.register:
@@ -417,14 +448,18 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--synthetic", action="store_true")
     run.add_argument("--register", action="store_true")
     run.add_argument("--data-dir", default=str(ROOT / "dataset" / "keypoints"))
+    run.add_argument("--splits", default=None, help="use this splits.json, e.g. one that keeps signers apart")
     run.add_argument("--work-dir", default=str(ROOT / "work"))
     run.add_argument("--registry-dir", default=str(ROOT / "registry"))
     run.add_argument("--epochs", type=int, default=None)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--n-augment", type=int, default=None)
     run.add_argument("--version", default=None)
-    run.add_argument("--min-macro-f1", type=float, default=None)
-    run.add_argument("--max-latency-ms", type=float, default=None)
+    run.add_argument(
+        "--rehearsal",
+        action="store_true",
+        help="Exercise the release path: macro-F1 is recorded but not enforced, and the model is marked.",
+    )
     run.add_argument(
         "--corrupt-checkpoint",
         action="store_true",
@@ -436,6 +471,11 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--data-dir", default=str(ROOT / "dataset" / "keypoints"))
     check.add_argument("--report", default=None, help="write the full JSON report here")
     check.set_defaults(func=cmd_check_data)
+
+    copies = sub.add_parser("drop-copies", help="write a new dataset version without repeated recordings")
+    copies.add_argument("--data-dir", required=True)
+    copies.add_argument("--out", required=True)
+    copies.set_defaults(func=cmd_drop_copies)
 
     registry = sub.add_parser("registry")
     reg_sub = registry.add_subparsers(dest="registry_command", required=True)

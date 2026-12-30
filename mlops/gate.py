@@ -12,6 +12,8 @@ import torch
 from src.train.modeling import LSTMClassifier
 
 
+THRESHOLDS = json.loads((Path(__file__).parent / "thresholds.json").read_text(encoding="utf-8"))
+
 REQUIRED_METADATA = (
     "model_version",
     "commit",
@@ -63,6 +65,7 @@ def evaluate_gate(
     min_macro_f1: Optional[float] = None,
     max_latency_ms: Optional[float] = None,
     expected_in_feat: int = 628,
+    rehearsal: bool = False,
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     metadata_path = candidate_dir / "metadata.json"
@@ -150,7 +153,10 @@ def evaluate_gate(
         )
     else:
         ok = macro is not None and float(macro) >= float(min_macro_f1)
-        checks.append(_check("macro_f1", ok, f"macro_f1_supported={macro} min={min_macro_f1}"))
+        note = " (rehearsal, not enforced)" if rehearsal else ""
+        checks.append(
+            _check("macro_f1", ok, f"macro_f1_supported={macro} min={min_macro_f1}{note}", required=not rehearsal)
+        )
 
     latency = None
     if summary_path.exists():
@@ -169,6 +175,7 @@ def evaluate_gate(
     required_failed = [c["name"] for c in checks if c["required"] and not c["passed"]]
     report = {
         "passed": not required_failed,
+        "rehearsal": rehearsal,
         "failed_required": required_failed,
         "checks": checks,
     }
