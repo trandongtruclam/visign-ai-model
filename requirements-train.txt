@@ -1,0 +1,4 @@
+# Training pipeline dependencies. Install CPU torch first from the PyTorch index.
+numpy==1.26.4
+pandas==2.3.3
+scikit-learn==1.7.2

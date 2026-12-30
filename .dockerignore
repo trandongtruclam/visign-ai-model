@@ -14,3 +14,11 @@ artifacts/best_model.pt
 *.md
 .env
 .env.*
+work/
+registry/
+reports/
+models/
+ci/
+tests/
+mlops/
+requirements-train.txt

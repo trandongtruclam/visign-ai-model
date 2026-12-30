@@ -30,7 +30,7 @@ COPY --chown=appuser:appuser app.py label_mapping.json ./
 COPY --chown=appuser:appuser src ./src
 COPY --chown=appuser:appuser templates ./templates
 COPY --chown=appuser:appuser data/cleaned_data.csv ./data/cleaned_data.csv
-COPY --chown=appuser:appuser artifacts/lstm_150.pt ./artifacts/lstm_150.pt
+COPY --chown=appuser:appuser artifacts/lstm_150.pt artifacts/metadata.json ./artifacts/
 
 RUN chown -R appuser:appuser /app
 

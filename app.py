@@ -4,7 +4,9 @@ import contextvars
 import csv
 import json
 import os
+import re
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -14,12 +16,17 @@ import numpy as np
 
 import torch
 import mediapipe as mp
-from fastapi import FastAPI, Request, UploadFile, File, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from src import metrics
 from src.train.modeling import LSTMClassifier
 from src.train.preprocess_pipeline import (
     center_and_scale,
@@ -38,9 +45,16 @@ MIN_FRAMES = int(os.environ.get("MIN_FRAMES", "10"))
 MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "600"))
 MAX_VIDEO_BYTES = int(os.environ.get("MAX_VIDEO_BYTES", str(20 * 1024 * 1024)))
 TOP_K = int(os.environ.get("TOP_K", "5"))
+# Percent, same variable and default as the web route that grades the learner.
+MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "50"))
 
 # Milliseconds per stage for the current request. Values only, never payloads.
 request_stages: contextvars.ContextVar[Dict[str, float]] = contextvars.ContextVar("request_stages")
+
+
+def sign_key(text: str) -> str:
+    """Match lesson text such as "là gì?" with the file-safe model label "là gì_"."""
+    return " ".join(re.sub(r"[\W_]+", " ", unicodedata.normalize("NFC", text).lower()).split())
 
 
 def note_stage(name: str, started: float) -> None:
@@ -60,6 +74,10 @@ async def access_log(request: Request, call_next):
     started = time.perf_counter()
     status_code = 500
     error_type = "-"
+    # Probes and scrapes would drown out real traffic in the dashboard.
+    tracked = request.url.path not in ("/metrics", "/healthz", "/readyz")
+    if tracked:
+        metrics.HTTP_IN_FLIGHT.inc()
     try:
         response = await call_next(request)
         status_code = response.status_code
@@ -67,7 +85,12 @@ async def access_log(request: Request, call_next):
         error_type = type(exc).__name__
         raise
     finally:
-        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        elapsed = time.perf_counter() - started
+        if tracked:
+            metrics.HTTP_IN_FLIGHT.dec()
+            route = getattr(request.scope.get("route"), "path", "unmatched")
+            metrics.record_request(route, status_code, elapsed, stages)
+        duration_ms = round(elapsed * 1000, 1)
         version = "-" if model_bundle is None else model_bundle.get("model_version", "-")
         stage_fields = " ".join(f"{key}={value}" for key, value in stages.items())
         print(
@@ -78,6 +101,19 @@ async def access_log(request: Request, call_next):
         request_stages.reset(token)
     response.headers["x-request-id"] = request_id
     return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def count_rejected(request: Request, exc: StarletteHTTPException):
+    if exc.status_code in (413, 422):
+        metrics.INPUT_REJECTED.labels(reason=str(exc.detail)).inc()
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def count_invalid(request: Request, exc: RequestValidationError):
+    metrics.INPUT_REJECTED.labels(reason="invalid_request").inc()
+    return await request_validation_exception_handler(request, exc)
 
 if ENABLE_WEB_UI:
     static_dir = Path("static")
@@ -170,14 +206,23 @@ def load_model_bundle(checkpoint_path: Path, json_path: Optional[Path] = None):
     idx_to_label = {idx: label for label, idx in label2idx.items()}
     input_dim = config.get("in_feat")
     
+    # metadata.json is written next to the checkpoint by `registry export`.
+    meta_path = checkpoint_path.parent / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    model_version = meta.get("model_version") or checkpoint_path.name
+    dataset_version = meta.get("dataset_version") or "unknown"
+
     model_bundle = {
         "model": model,
         "idx_to_label": idx_to_label,
         "label2idx": label2idx,  # Lưu thêm để dùng cho API
+        "sign_by_key": {sign_key(label): label for label in label2idx},
         "input_dim": input_dim,
         "device": device,
-        "model_version": checkpoint_path.name,
+        "model_version": model_version,
+        "dataset_version": dataset_version,
     }
+    metrics.record_model(model_version, dataset_version, list(label2idx))
     
     print(f"Model loaded successfully. Device: {device}, Classes: {len(idx_to_label)}")
 
@@ -254,13 +299,14 @@ def build_feature_sequence(
         feat = np.concatenate([feat, velocity], axis=-1)
     
     frame_mask = np.maximum(lh_mask, rh_mask).astype(np.float32)
+    metrics.HAND_PRESENCE.observe(float(frame_mask.mean()))
     if frame_mask.sum() == 0:
         frame_mask[:] = 1.0
     
     return {"features": feat.astype(np.float32), "frame_mask": frame_mask}
 
 
-def process_video(video_bytes: bytes) -> Dict:
+def process_video(video_bytes: bytes, target_sign: str = "") -> Dict:
     """Process video and return predictions."""
     global model_bundle
     
@@ -376,6 +422,11 @@ def process_video(video_bytes: bytes) -> Dict:
         label = model_bundle["idx_to_label"].get(int(idx), str(idx))
         predictions.append({"label": label, "probability": float(probs[idx] * 100.0)})
     note_stage("serialize_ms", started)
+    confidence = float(probs[top_indices[0]])
+    metrics.record_prediction(predictions[0]["label"], confidence)
+    sign = model_bundle["sign_by_key"].get(sign_key(target_sign))
+    if sign is not None:
+        metrics.record_attempt(sign, predictions[0]["label"], confidence, MIN_CONFIDENCE / 100)
 
     return {"predictions": predictions, "model_version": model_bundle.get("model_version")}
 
@@ -442,6 +493,28 @@ async def readyz():
     }
 
 
+@app.get("/metadata")
+async def metadata():
+    """Serving identity for smoke tests. Does not include weights or payloads."""
+    if model_bundle is None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "reason": "model_not_loaded"},
+        )
+    return {
+        "model_version": model_bundle.get("model_version"),
+        "dataset_version": model_bundle.get("dataset_version"),
+        "checkpoint": str(CHECKPOINT_PATH),
+        "num_classes": len(model_bundle.get("label2idx") or {}),
+        "in_feat": model_bundle.get("input_dim"),
+    }
+
+
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     """Main page. Disabled in the cluster so the image does not need the dataset browser."""
@@ -467,13 +540,13 @@ async def index(request: Request):
 
 
 @app.post("/api/predict")
-async def predict_video(file: UploadFile = File(...)):
+async def predict_video(file: UploadFile = File(...), target_sign: str = Form("")):
     """Predict sign language from uploaded video."""
     started = time.perf_counter()
     video_bytes = await file.read()
     note_stage("upload_ms", started)
     try:
-        result = process_video(video_bytes)
+        result = process_video(video_bytes, target_sign)
         return JSONResponse(content=result)
     except HTTPException:
         raise
@@ -503,14 +576,16 @@ async def predict_keypoints(keypoints_data: KeypointsRequest):
         # Convert JSON format to numpy arrays
         keypoint_buffer = []
         for kp_frame in keypoint_buffer_raw:
-            # Helper to convert list to numpy array with correct shape
+            # An empty part means "not detected" and becomes zeros. Any other shape is a client error.
             def to_array(data, expected_len):
-                arr = np.zeros((expected_len, 3), dtype=np.float32)
-                if isinstance(data, list) and len(data) > 0:
-                    data_array = np.array(data, dtype=np.float32)
-                    if data_array.ndim == 2 and data_array.shape[1] == 3:
-                        copy_len = min(expected_len, data_array.shape[0])
-                        arr[:copy_len] = data_array[:copy_len]
+                if not data:
+                    return np.zeros((expected_len, 3), dtype=np.float32)
+                try:
+                    arr = np.array(data, dtype=np.float32)
+                except (TypeError, ValueError):
+                    arr = None
+                if arr is None or arr.shape != (expected_len, 3):
+                    raise HTTPException(status_code=422, detail="keypoint_shape_mismatch")
                 return arr
             
             kp = {
@@ -551,6 +626,7 @@ async def predict_keypoints(keypoints_data: KeypointsRequest):
             label = model_bundle["idx_to_label"].get(int(idx), str(idx))
             predictions.append({"label": label, "probability": float(probs[idx] * 100.0)})
         note_stage("serialize_ms", started)
+        metrics.record_prediction(predictions[0]["label"], float(probs[top_indices[0]]))
 
         return JSONResponse(content={
             "predictions": predictions,

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -589,6 +590,7 @@ def train_model(args: argparse.Namespace) -> None:
     best_path = output_dir / "best_model.pt"
 
     for epoch in range(1, args.epochs + 1):
+        epoch_start = time.perf_counter()
         train_metrics = train_one_epoch(
             model,
             train_loader,
@@ -620,7 +622,7 @@ def train_model(args: argparse.Namespace) -> None:
         print(
             f"Epoch {epoch:03d} | "
             f"train_loss={metrics['train_loss']:.4f} val_loss={metrics['val_loss']:.4f} "
-            f"train_f1={metrics['train_f1']:.4f} val_f1={metrics['val_f1']:.4f} lr={metrics['lr']:.6f}"
+            f"train_f1={metrics['train_f1']:.4f} val_f1={metrics['val_f1']:.4f} lr={metrics['lr']:.6f} time={time.perf_counter() - epoch_start:.0f}s"
         )
 
         if metrics["val_f1"] > best_metric + args.improve_delta:

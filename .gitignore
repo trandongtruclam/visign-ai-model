@@ -25,6 +25,12 @@ ENV/
 static/*
 !static/.gitkeep
 
+# Pipeline workdirs and local registry. Serving still uses artifacts/.
+work/
+registry/
+reports/
+models/
+
 # Logs
 *.log
 
