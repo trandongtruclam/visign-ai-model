@@ -6,7 +6,7 @@ Ngày gốc: 2026-12-07. Sửa 2026-12-29: cửa train và đăng ký model là 
 
 Khóa luận một tác giả: Trần Đồng Trúc Lam. Bảng 16 tuần có hai cột Sinh viên 1 và Sinh viên 2; hai cột đó chỉ là phân rã việc MLOps và hạ tầng, không phải hai người bảo vệ.
 
-Runtime bảo vệ là Jenkins gọi pipeline tự viết, với Model Registry trên S3. ClearML và GitHub Actions là tài liệu tham khảo trong đề cương hoặc CI phụ trên repo web. Chúng không thay Jenkins làm đường phát hành model.
+Runtime bảo vệ là Jenkins gọi pipeline tự viết, với Model Registry trên S3. ClearML là tài liệu tham khảo trong đề cương. GitHub Actions nằm trên repo `visign` (`web-ci`, `ml-pipeline`, `release`) và là CI phụ. Chúng không thay Jenkins làm đường phát hành model.
 
 Baseline inference một process đã đo ngày 2026-12-08 (`docs/baseline.md`). Số đó là prior measurement, không thay các nhóm thí nghiệm bảo vệ còn thiếu.
 
@@ -48,10 +48,10 @@ Overlay staging ghim tên ECR và để tag `set-by-staging-up`; Jenkins ghi dig
 
 Các mục này không bị xếp “làm sau”. Chúng là khoảng trống còn lại so với đề cương và spec #1.
 
-- Canary: `ci/canary.sh`, `ci/canary.env` và Deployment `model-api-canary` đã có. `Jenkinsfile` model chưa gọi Canary. Đường Jenkins hiện tại là train, Quality Gate, build, scan, deploy rolling, Smoke test schema.
+- Canary: cây làm việc có `ci/canary.sh`, `ci/canary.env` và Deployment `model-api-canary`. `Jenkinsfile` model chưa gọi Canary. Đường Jenkins hiện tại là train, Quality Gate, build, scan, deploy rolling, Smoke test schema.
 - Drift proxy: metric confidence, hand presence, accuracy bài luyện và alert `visign-drift` đã có. Alert ghi là tín hiệu điều tra. Chưa có artifact reference từ tập train. Alert không kích hoạt Continuous Training. Log không lưu video hay keypoint người học.
 - Serverless đối chứng: chưa có số cold start, p95, error rate.
-- Published baseline: chưa công bố bằng cách đo lại checkpoint đang phục vụ trên tập test Source-disjoint split hiện tại. Sàn `min_macro_f1 = 0.40` trong `mlops/thresholds.json` không phải Published baseline. Số lịch sử 0.4444 trong `ai-model/docs/EVAL_REPORT.md` là điểm bị leak, không dùng làm mốc chất lượng.
+- Published baseline: chưa công bố bằng cách đo lại checkpoint đang phục vụ trên tập test Source-disjoint split hiện tại. Sàn `min_macro_f1 = 0.40` trong `mlops/thresholds.json` không phải Published baseline. Spec #1 đánh dấu số lịch sử 0.4444 là điểm bị leak, không dùng làm mốc chất lượng. `ai-model/docs/EVAL_REPORT.md` vẫn in 0.4444 kèm 18 mẫu và 18/274 lớp, chưa gắn nhãn leak.
 - Quality Gate hiện kiểm load, NaN/Inf, mapping lớp, input width 628, split leak, macro-F1 và latency theo file ngưỡng đã commit. Pipeline truyền ngưỡng đó vào Gate. Smoke test schema chạy sau deploy, chưa nằm trong Gate. Gate chưa so cấu hình MediaPipe train và serve. Gate chưa từ chối tập test rỗng bằng một mục riêng.
 - Dataset version hiện là tên thư mục cộng `dataset_hash` từ content hash của manifest và `splits.json`. Mục 5.1 đòi băm thêm mã tiền xử lý, tham số augment và thời điểm tạo.
 - Metadata ghi commit, dataset hash, seed, hyperparameter, library versions, metric, cờ synthetic/rehearsal. `precision_weighted` và `recall_weighted` đang cùng lấy từ weighted F1. Chưa ghi thời điểm bắt đầu, kết thúc và wall-clock train. `image_digest` để trống đến khi Jenkins build.
@@ -71,19 +71,19 @@ Các mục này không bị xếp “làm sau”. Chúng là khoảng trống c�
 
 ### Continuous Training và Jenkins
 
-`ai-model/Jenkinsfile` chạy trên EKS, `disableConcurrentBuilds()`. Trigger: poll SCM mỗi 15 phút, cron thứ Hai, hoặc chạy tay. Các stage: lấy dataset và registry từ S3; `ci/train.sh` (cài dependency, `unittest`, `pipeline run`, `registry release`); build image Kaniko; ghi digest; scan ECR; `ci/deploy.sh`. Bản Rejected dừng trước build image. Registry được sync lại S3 khi job kết thúc. Deploy hoặc smoke fail thì restore image cũ và `registry abort`.
+`ai-model/Jenkinsfile` chạy trên EKS, `disableConcurrentBuilds()`. Trigger: poll SCM mỗi 15 phút, cron thứ Hai, hoặc chạy tay. Các stage: lấy dataset và registry từ S3; `ci/train.sh` (cài dependency, `unittest`, `pipeline run`, `registry release`); build image Kaniko; ghi digest; scan ECR; `ci/deploy.sh`. Bản Rejected dừng trước build image. Registry được sync lại S3 khi job kết thúc. Deploy hoặc Smoke test schema fail thì restore image cũ và `registry abort`.
 
 Jenkins model chưa có stage lint riêng. Unit test chạy trong `ci/train.sh`.
 
 ### Quality Gate
 
-`mlops/gate.py` ghi `gate_report.json`. Fail thì candidate vào Rejected, không release. Ngưỡng nằm trong `mlops/thresholds.json`, đổi phải commit. `--rehearsal` dùng để tập luồng phát hành.
+`mlops/gate.py` ghi `gate_report.json`. Fail thì bản Pending không được release và vào Rejected. Ngưỡng nằm trong `mlops/thresholds.json`, đổi phải commit. `--rehearsal` dùng để tập luồng phát hành.
 
 ### Model Registry
 
-File `registry/registry.json`, trạng thái Pending, Approved, Rejected. Alias `staging` và `production` map về Approved. Promote bản mới thì bản Approved cũ hạ về Pending. Synthetic không lên Approved trừ `--allow-synthetic`. Release từ chối Pending kém Approved trên cùng `dataset_hash`. Rollback đòi Gate đã pass. `ci/rollback.sh` đòi `image_digest`. History ghi promote, release, digest, rollback, abort.
+File `registry/registry.json`, trạng thái Pending, Approved, Rejected. Alias `staging` và `production` map về Approved. Promote bản mới thì bản Approved cũ hạ về Pending. Synthetic không lên Approved trừ `--allow-synthetic`. Release từ chối Pending kém Approved trên cùng `dataset_hash`. Rollback đòi Quality Gate đã pass. `ci/rollback.sh` đòi `image_digest`. History ghi register, promote, Rejected, rollback. Digest ghi vào `metadata.json`, không thành một dòng history riêng.
 
-Con trỏ local hiện tại: `real-1ep-s42` đang Approved. Bản đó train 1 epoch, macro-F1 supported 0.0 trên 18 mẫu test. Đây là bản tập luồng, không phải Published baseline.
+Con trỏ local hiện tại: `real-1ep-s42` đang Approved. Bản đó train 1 epoch, macro-F1 supported 0.0 trên 18 mẫu test. Registry reason là `smoke release: real data, 1 epoch, macro-F1 threshold unlocked`. Metadata không có cờ rehearsal. Bản này không phải Published baseline.
 
 ### Serving, metric, Drift proxy, rollback
 
@@ -103,7 +103,7 @@ Mã không đổi tên. Khóa luận đọc theo bảng này.
 | --- | --- |
 | Pending | candidate: bản ứng viên đã đăng ký, chưa phục vụ |
 | Approved | con trỏ phục vụ hiện tại, dùng chung cho staging và production trên cụm này |
-| Rejected | không phát hành vì Gate, release, hoặc deploy thất bại |
+| Rejected | không phát hành vì Quality Gate, release, hoặc deploy thất bại |
 | Approved cũ hạ về Pending | archived |
 
 Rejected không phải archived. Cụm hiện tại không có hai con trỏ staging và production độc lập.
@@ -115,9 +115,9 @@ Rejected không phải archived. Cụm hiện tại không có hai con trỏ sta
 | 1. Phân tích hệ thống hiện có | Baseline 2026-12-08, `PIPELINE.md`, research MLOps, ADR này | — | Model là workload của Living service, không phải đóng góp thuật toán mới |
 | 2. Kiến trúc Cloud-native | Container web và model, probe, secret, S3 artifact, ECR, EKS | Overlay prod còn tag `pending`; Argo CD chưa apply prod | HTTPS/ACM chưa có hosted zone |
 | 3. Pipeline dữ liệu và train | `check-data`, Source-disjoint split, augment chỉ tập train, train, evaluate, metadata một phần | Hash dataset version đủ mục 5.1; precision/recall đúng nghĩa; wall-clock train | Không thu dataset lớn, không đổi kiến trúc model |
-| 4. CI/CD | Jenkins model: test, train, Gate, release, build, scan, deploy, Smoke test schema, rollback | Canary trên Jenkinsfile; Gate khóa Published baseline; Smoke test schema trong Gate; so MediaPipe train/serve | GitHub Actions trên repo web là CI phụ |
+| 4. CI/CD | Jenkins model: test, train, Quality Gate, release, build, scan, deploy, Smoke test schema, rollback | Canary trên Jenkinsfile; Quality Gate khóa Published baseline; Smoke test schema trong Quality Gate; so MediaPipe train/serve | GitHub Actions trên repo `visign` là CI phụ, kể cả workflow model |
 | 5. Kubernetes và Serverless đối chứng | Probe, limit, rolling, HPA, PDB | Số Serverless đối chứng, hoặc biên bản dừng kỹ thuật | Serverless đối chứng không nhận traffic người học; không dùng SageMaker Serverless |
-| 6. Giám sát và Drift proxy | Metric serving, dashboard, alert latency/error, Drift proxy confidence/hand presence/accuracy bài luyện | Reference hand presence và confidence từ tập train | Không lưu payload người học; không có nhãn online; alert không phải concept drift đã xác nhận; alert không auto-retrain |
+| 6. Giám sát và Drift proxy | Metric serving, dashboard, alert latency/error, Drift proxy confidence/hand presence/accuracy bài luyện | Artifact reference từ phân bố tập train cho hand presence và confidence | Không lưu payload người học; không có nhãn online; alert không phải concept drift đã xác nhận; alert không kích hoạt Continuous Training |
 | 7. Đánh giá định lượng | Prior measurement: baseline 2026-12-08; rollback local 92–100 s ngày 2026-12-30 | Nhóm thí nghiệm 1, 3, 4, 5 và cánh Serverless đối chứng cho bộ bảo vệ | Tập test 18 mẫu, 18/274 lớp có support, 256 lớp không chấm được. Không train lại để cứu accuracy |
 
 Chi tiết mapping nằm ở `docs/mapping-de-cuong-ma.md`.

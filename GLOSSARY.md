@@ -49,7 +49,7 @@ Bản mới chạy trên Pod phụ, được so với bản đang phục vụ tr
 _Avoid_: rolling update, demo script rời
 
 **Drift proxy**:
-Tín hiệu điều tra suy giảm hoặc lệch phân bố, gồm confidence, hand presence, accuracy bài luyện, và reference từ tập train. Không phải bằng chứng concept drift và không tự kích hoạt train.
+Tín hiệu điều tra suy giảm hoặc lệch phân bố, gồm confidence, hand presence, accuracy bài luyện. Reference từ tập train thuộc Drift proxy khi artifact đó được lưu; mã hiện tại chưa có artifact đó. Không phải bằng chứng concept drift đã xác nhận và không kích hoạt Continuous Training.
 _Avoid_: concept drift đã xác nhận, lưu payload người dùng
 
 **Smoke test schema**:
@@ -85,7 +85,7 @@ Runtime bảo vệ: gọi pipeline tự viết, Quality Gate, Model Registry, bu
 _Avoid_: GitHub Actions làm đường phát hành model, ClearML runtime
 
 **GitHub Actions**:
-CI phụ trên repo web. Không phải runtime bảo vệ của model.
+CI phụ trên repo `visign`, gồm workflow web và workflow model. Không phải runtime bảo vệ của model.
 _Avoid_: Jenkins
 
 **ClearML**:
